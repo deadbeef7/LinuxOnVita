@@ -130,7 +130,7 @@ new file mode 100644
 index 000000000..a531b5c60
 --- /dev/null
 +++ b/drivers/cpufreq/vita-cpufreq.c
-@@ -0,0 +1,162 @@
+@@ -0,0 +1,172 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * PlayStation Vita SoC (CXD5441GG) CPUFreq Driver

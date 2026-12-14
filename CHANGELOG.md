@@ -14,6 +14,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) co
 - Added the `dtb-$(CONFIG_ARCH_VITA)` rule so the Vita device trees are built with the kernel.
 - Enabled the audio codec, I2S/SPDIF, DMAC4, and fixed-regulator options in `vita_defconfig` and in the Docker kernel build script.
 - The kernel build script now prints a warning when a tracked patch does not apply, instead of skipping it silently.
+- The rootfs build now adds `aplay`, `amixer`, and `alsactl` (ALSA userspace tools) through a tracked Buildroot patch, so audio can be tested on the Vita with `aplay` and controlled with `amixer`.
+- Fixed the line count in the cpufreq patch (`0004-vita-cpufreq-driver.patch`). The new-file hunk said 162 lines but the file has 172. The truncated tail of `vita-cpufreq.c` now applies, and the driver compiles.
 
 ### Notes
 - The I2S and SPDIF register maps are not public yet. The drivers take the blocks out of reset, enable their clocks, dump the registers to `dmesg`, and stream PCM through DMAC4 at the device tree `vita,tx-fifo-offset`. Audio output is not verified on hardware.

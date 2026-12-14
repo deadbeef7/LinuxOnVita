@@ -1,0 +1,14 @@
+diff --git a/buildroot-vita/configs/vita_defconfig b/buildroot-vita/configs/vita_defconfig
+index 298c21c..764c8c7 100644
+--- a/buildroot-vita/configs/vita_defconfig
++++ b/buildroot-vita/configs/vita_defconfig
+@@ -33,6 +33,9 @@ BR2_PACKAGE_WPA_SUPPLICANT=y
+ BR2_PACKAGE_WPA_SUPPLICANT_CLI=y
+ BR2_PACKAGE_WPA_SUPPLICANT_PASSPHRASE=y
+ BR2_PACKAGE_WPA_SUPPLICANT_CTRL_IFACE=y
++BR2_PACKAGE_ALSA_UTILS=y
++BR2_PACKAGE_ALSA_UTILS_APLAY=y
++BR2_PACKAGE_ALSA_UTILS_AMIXER=y
+ BR2_PACKAGE_BASH=y
+ BR2_PACKAGE_HTOP=y
+ BR2_PACKAGE_PROCPS_NG=y
