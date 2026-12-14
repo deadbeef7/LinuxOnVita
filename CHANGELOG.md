@@ -16,6 +16,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) co
 - The kernel build script now prints a warning when a tracked patch does not apply, instead of skipping it silently.
 - The rootfs build now adds `aplay`, `amixer`, and `alsactl` (ALSA userspace tools) through a tracked Buildroot patch, so audio can be tested on the Vita with `aplay` and controlled with `amixer`.
 - Fixed the line count in the cpufreq patch (`0004-vita-cpufreq-driver.patch`). The new-file hunk said 162 lines but the file has 172. The truncated tail of `vita-cpufreq.c` now applies, and the driver compiles.
+- Regenerated the broken kernel patches `0001`, `0002`, `0003`, and `0005` from real diffs against upstream `linux_vita` (`vita-port-6.12.0`). They now apply cleanly in order on a pristine tree. Patch `0003` keeps its mixed CR/LF line endings in `sdhci-vita.c` byte-exact. Patch `0004` no longer re-adds the `broken-cd`/`cap-sd-highspeed` lines that patch `0003` already adds. Patch `0005` now appends the display blocks to the real board files and builds the DRM driver. The full kernel cross-builds with all six patches, and a full Buildroot rootfs build completes. The image contains `usr/bin/aplay`, `usr/bin/amixer`, and `usr/lib/libasound.so.2`.
 
 ### Notes
 - The I2S and SPDIF register maps are not public yet. The drivers take the blocks out of reset, enable their clocks, dump the registers to `dmesg`, and stream PCM through DMAC4 at the device tree `vita,tx-fifo-offset`. Audio output is not verified on hardware.

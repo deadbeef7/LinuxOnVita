@@ -1,5 +1,5 @@
 diff --git a/arch/arm/boot/dts/vita1000.dts b/arch/arm/boot/dts/vita1000.dts
-index ec05ab2a0..b67777c3c 100644
+index ec05ab2a..b67777c3 100644
 --- a/arch/arm/boot/dts/vita1000.dts
 +++ b/arch/arm/boot/dts/vita1000.dts
 @@ -11,6 +11,9 @@
@@ -16,7 +16,7 @@ index ec05ab2a0..b67777c3c 100644
  	status = "okay";
  };
  
--/* I2C1 disabled - bus scan empty on PCH-1000 (no powered consumers) */
+-/* I2C1 disabled — bus scan empty on PCH-1000 (no powered consumers) */
 +&i2c1 {
 +	status = "okay";
 +};
@@ -41,7 +41,7 @@ index ec05ab2a0..b67777c3c 100644
 +	status = "okay";
 +};
 diff --git a/arch/arm/boot/dts/vita2000.dts b/arch/arm/boot/dts/vita2000.dts
-index 04e833fc2..030977b38 100644
+index 04e833fc..d67261f7 100644
 --- a/arch/arm/boot/dts/vita2000.dts
 +++ b/arch/arm/boot/dts/vita2000.dts
 @@ -11,6 +11,9 @@
@@ -54,11 +54,10 @@ index 04e833fc2..030977b38 100644
  	chosen {
  		bootargs = "earlyprintk keep_bootcon console=tty0";
  
-@@ -25,3 +28,27 @@ framebuffer0: framebuffer@20000000 {
+@@ -25,3 +28,26 @@ framebuffer0: framebuffer@20000000 {
  		};
  	};
  };
-+
 +&i2c0 {
 +	status = "okay";
 +};
