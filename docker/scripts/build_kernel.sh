@@ -53,9 +53,12 @@ if [ -d "${PORT_DIR}" ]; then
     # Apply tracked kernel patches (DTS SD2Vita support, etc.)
     if [ -d "${BUILD_DIR}/patches/kernel" ]; then
         for p in "${BUILD_DIR}/patches/kernel/"*.patch; do
-            if [ -f "$p" ] && git -C "${PORT_DIR}/linux_vita" apply --check "$p" >/dev/null 2>&1; then
+            [ -f "$p" ] || continue
+            if git -C "${PORT_DIR}/linux_vita" apply --check "$p" >/dev/null 2>&1; then
                 echo "Applying kernel patch: $p"
-                git -C "${PORT_DIR}/linux_vita" apply "$p" || true
+                git -C "${PORT_DIR}/linux_vita" apply "$p"
+            else
+                echo "WARNING: kernel patch does not apply, skipped: $(basename "$p")"
             fi
         done
     fi
@@ -112,6 +115,12 @@ if [ -d "${PORT_DIR}" ]; then
     "${PORT_DIR}/linux_vita/scripts/config" --file "${PORT_DIR}/linux_vita/.config" --enable CONFIG_DRM
     "${PORT_DIR}/linux_vita/scripts/config" --file "${PORT_DIR}/linux_vita/.config" --enable CONFIG_DRM_FBDEV_EMULATION
     "${PORT_DIR}/linux_vita/scripts/config" --file "${PORT_DIR}/linux_vita/.config" --enable CONFIG_DRM_VITA
+    "${PORT_DIR}/linux_vita/scripts/config" --file "${PORT_DIR}/linux_vita/.config" --enable CONFIG_SND
+    "${PORT_DIR}/linux_vita/scripts/config" --file "${PORT_DIR}/linux_vita/.config" --enable CONFIG_SND_SOC
+    "${PORT_DIR}/linux_vita/scripts/config" --file "${PORT_DIR}/linux_vita/.config" --enable CONFIG_SND_SOC_VITA
+    "${PORT_DIR}/linux_vita/scripts/config" --file "${PORT_DIR}/linux_vita/.config" --enable CONFIG_SND_SOC_WM8962
+    "${PORT_DIR}/linux_vita/scripts/config" --file "${PORT_DIR}/linux_vita/.config" --enable CONFIG_SND_SOC_SPDIF
+    "${PORT_DIR}/linux_vita/scripts/config" --file "${PORT_DIR}/linux_vita/.config" --enable CONFIG_REGULATOR_FIXED_VOLTAGE
     "${PORT_DIR}/linux_vita/scripts/config" --file "${PORT_DIR}/linux_vita/.config" --enable CONFIG_RD_XZ
     make -C "${PORT_DIR}/linux_vita" ARCH=arm CROSS_COMPILE="${CROSS_COMPILE}" olddefconfig
     
@@ -146,9 +155,12 @@ else
     # Apply tracked kernel patches (DTS SD2Vita support, button mask, etc.)
     if [ -d "${BUILD_DIR}/patches/kernel" ]; then
         for p in "${BUILD_DIR}/patches/kernel/"*.patch; do
-            if [ -f "$p" ] && git apply --check "$p" >/dev/null 2>&1; then
+            [ -f "$p" ] || continue
+            if git apply --check "$p" >/dev/null 2>&1; then
                 echo "Applying kernel patch: $p"
-                git apply "$p" || true
+                git apply "$p"
+            else
+                echo "WARNING: kernel patch does not apply, skipped: $(basename "$p")"
             fi
         done
     fi
@@ -191,6 +203,12 @@ else
     ./scripts/config --file .config --enable CONFIG_DRM
     ./scripts/config --file .config --enable CONFIG_DRM_FBDEV_EMULATION
     ./scripts/config --file .config --enable CONFIG_DRM_VITA
+    ./scripts/config --file .config --enable CONFIG_SND
+    ./scripts/config --file .config --enable CONFIG_SND_SOC
+    ./scripts/config --file .config --enable CONFIG_SND_SOC_VITA
+    ./scripts/config --file .config --enable CONFIG_SND_SOC_WM8962
+    ./scripts/config --file .config --enable CONFIG_SND_SOC_SPDIF
+    ./scripts/config --file .config --enable CONFIG_REGULATOR_FIXED_VOLTAGE
     make ARCH=arm CROSS_COMPILE="${CROSS_COMPILE}" olddefconfig
     make ARCH=arm CROSS_COMPILE="${CROSS_COMPILE}" -j"$(nproc)" zImage
     make ARCH=arm CROSS_COMPILE="${CROSS_COMPILE}" sony/vita1000.dtb sony/vita2000.dtb sony/pstv.dtb

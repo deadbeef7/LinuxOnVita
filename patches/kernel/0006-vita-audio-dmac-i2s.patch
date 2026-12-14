@@ -1,0 +1,1864 @@
+PlayStation Vita audio bring-up: DMAC4, I2S, SPDIF and WM8962
+
+Add a baseline audio stack for the PS Vita and PS TV under Linux 6.12:
+
+  - drivers/dma/vita-dmac4.c: dmaengine driver for the DMAC4 controller at
+    0xE0400000.  DMAC4 has 16 channels and four interrupt gates at
+    channel groups of four.  It supports memcpy, single-segment slave
+    transfers and cyclic transfers; the MOD_LEN fields in the length
+    register keep a transfer pointed at a fixed FIFO address.  Reset and
+    clock gate for DMAC4 are secure-only, so the driver relies on the
+    state left by the firmware.
+
+  - sound/soc/vita: ASoC drivers for the Kermit I2S block (0xE0420000),
+    the PS TV SPDIF block (0xE04D0000) and a machine driver.  The WM1803E
+    / WM1804E codec on I2C0 address 0x1A is driven by the mainline
+    wm8962 codec driver.  The PS TV uses SPDIF to the ADV7533 and the
+    generic spdif-dit codec.
+
+  - drivers/mfd/vita-syscon.c: AudioClk control through the P1P40167
+    clockgen (bit 4 enable, bit 0 = 44.1/48 kHz select) plus a sysfs
+    attribute.
+
+The internal register map of the I2S and SPDIF blocks is not public.  The
+baseline does not write unknown registers: it takes the blocks out of
+reset, enables their Pervasive clock gates, dumps the registers to dmesg,
+and lets DMAC4 feed the transmit FIFO at the offset given by the
+"vita,tx-fifo-offset" device tree property.  This works when the firmware
+has already set the format and clocks; on a cold boot the dump is the
+input needed to complete the driver.
+
+DMAC4 is not MMU aware, so the CPU DAI drivers hand it the physical
+FIFO address taken from the device tree resource, not the ioremapped
+address.  A cyclic transfer moves the sample buffer pointer and keeps
+the FIFO address fixed for both directions.
+
+diff --git a/arch/arm/boot/dts/Makefile b/arch/arm/boot/dts/Makefile
+index efe38eb..026ffcc 100644
+--- a/arch/arm/boot/dts/Makefile
++++ b/arch/arm/boot/dts/Makefile
+@@ -39,3 +39,6 @@ subdir-y += unisoc
+ subdir-y += vt8500
+ subdir-y += xen
+ subdir-y += xilinx
++
++# PlayStation Vita family
++dtb-$(CONFIG_ARCH_VITA) += vita1000.dtb vita2000.dtb pstv.dtb
+diff --git a/arch/arm/boot/dts/vita.dtsi b/arch/arm/boot/dts/vita.dtsi
+index 5f7b546..1aceedc 100644
+--- a/arch/arm/boot/dts/vita.dtsi
++++ b/arch/arm/boot/dts/vita.dtsi
+@@ -133,7 +133,24 @@ i2c0: i2c@e0500000 {
+ 			resets = <&reset 68>;
+ 			#address-cells = <1>;
+ 			#size-cells = <0>;
+-			status = "disabled";
++			status = "okay";
++
++			/* Wolfson WM1803E / WM1804E, WM8962 compatible */
++			wm1803: codec@1a {
++				compatible = "wlf,wm8962";
++				reg = <0x1a>;
++				clocks = <&audio_mclk>;
++
++				DCVDD-supply = <&vdd_audio>;
++				DBVDD-supply = <&vdd_audio>;
++				AVDD-supply = <&vdd_audio>;
++				CPVDD-supply = <&vdd_audio>;
++				MICVDD-supply = <&vdd_audio>;
++				PLLVDD-supply = <&vdd_audio>;
++				SPKVDD1-supply = <&vdd_audio>;
++				SPKVDD2-supply = <&vdd_audio>;
++				status = "okay";
++			};
+ 		};
+ 
+ 		i2c1: i2c@e0510000 {
+@@ -265,6 +282,55 @@ syscon-rtc {
+ 
+ 		};
+ 
++
++		/* DMAC4: 16 channel audio DMA controller */
++		dmac4: dma-controller@e0400000 {
++			compatible = "vita,dmac4";
++			reg = <0xe0400000 0x1000>;
++			interrupts = <GIC_SPI 88 IRQ_TYPE_LEVEL_HIGH>,
++				     <GIC_SPI 89 IRQ_TYPE_LEVEL_HIGH>,
++				     <GIC_SPI 90 IRQ_TYPE_LEVEL_HIGH>,
++				     <GIC_SPI 91 IRQ_TYPE_LEVEL_HIGH>;
++			#dma-cells = <1>;
++			status = "okay";
++		};
++
++		/*
++		 * Kermit I2S0.  VitaOS streams PCM into the transmit FIFO
++		 * with DMAC4.  The FIFO offset is not public yet; it is a
++		 * device tree property so it can be corrected without a new
++		 * kernel build.
++		 */
++		i2s0: audio@e0420000 {
++			compatible = "vita,i2s";
++			reg = <0xe0420000 0x1000>,
++			      <0xe3102000 0x1000>;
++			reg-names = "i2s", "gate";
++			resets = <&reset 48>;
++			clocks = <&audio_mclk>;
++			clock-names = "mclk";
++			dmas = <&dmac4 0>;
++			dma-names = "tx";
++			#sound-dai-cells = <0>;
++			vita,i2s-index = <0>;
++			vita,tx-fifo-offset = <0x00>;
++			status = "okay";
++		};
++
++		/* Kermit SPDIF: PS TV HDMI audio through the ADV7533 */
++		spdif: audio@e04d0000 {
++			compatible = "vita,spdif";
++			reg = <0xe04d0000 0x1000>,
++			      <0xe3102000 0x1000>;
++			reg-names = "spdif", "gate";
++			resets = <&reset 60>;
++			dmas = <&dmac4 1>;
++			dma-names = "tx";
++			#sound-dai-cells = <0>;
++			vita,tx-fifo-offset = <0x00>;
++			status = "okay";
++		};
++
+ 		reset: reset@e3101000 {
+ 			compatible = "vita,reset";
+ 			#reset-cells = <1>;
+@@ -292,4 +358,33 @@ led-ps-button-blue {
+ 			default-state = "on";
+ 		};
+ 	};
++	audio_mclk: audio-clock {
++		compatible = "fixed-clock";
++		#clock-cells = <0>;
++		clock-frequency = <24576000>;
++		clock-output-names = "audio_mclk";
++	};
++
++	vdd_audio: regulator-audio {
++		compatible = "regulator-fixed";
++		regulator-name = "audio-vdd";
++		regulator-min-microvolt = <3300000>;
++		regulator-max-microvolt = <3300000>;
++		regulator-always-on;
++	};
++
++	spdif_out: spdif-transmitter {
++		compatible = "linux,spdif-dit";
++		#sound-dai-cells = <0>;
++	};
++
++	sound {
++		compatible = "vita,vita-audio";
++		audio-cpu = <&i2s0>;
++		audio-codec = <&wm1803>;
++		spdif-cpu = <&spdif>;
++		spdif-codec = <&spdif_out>;
++		vita,syscon = <&syscon>;
++		status = "okay";
++	};
+ };
+diff --git a/drivers/dma/Kconfig b/drivers/dma/Kconfig
+index d9ec1e6..6e43e35 100644
+--- a/drivers/dma/Kconfig
++++ b/drivers/dma/Kconfig
+@@ -789,3 +789,13 @@ config DMA_ENGINE_RAID
+ 	bool
+ 
+ endif
++
++config DMA_VITA_DMAC4
++	tristate "PlayStation Vita DMAC4 DMA controller"
++	depends on ARCH_VITA || COMPILE_TEST
++	select DMA_ENGINE
++	select DMA_VIRTUAL_CHANNELS
++	help
++	  Enable support for the DMAC4 DMA controller of the Sony PlayStation
++	  Vita (Sony Kermit SoC).  DMAC4 has 16 channels and is used by the
++	  I2S and SPDIF audio blocks.
+diff --git a/drivers/dma/Makefile b/drivers/dma/Makefile
+index ad6a03c..79981be 100644
+--- a/drivers/dma/Makefile
++++ b/drivers/dma/Makefile
+@@ -91,3 +91,4 @@ obj-y += qcom/
+ obj-y += stm32/
+ obj-y += ti/
+ obj-y += xilinx/
++obj-$(CONFIG_DMA_VITA_DMAC4) += vita-dmac4.o
+diff --git a/drivers/dma/vita-dmac4.c b/drivers/dma/vita-dmac4.c
+new file mode 100644
+index 0000000..037402f
+--- /dev/null
++++ b/drivers/dma/vita-dmac4.c
+@@ -0,0 +1,669 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * PlayStation Vita DMAC4 DMA controller driver
++ *
++ * The Vita (Sony "Kermit" SoC) has six general DMA controllers.  DMAC4 is
++ * the audio capable engine: it has 16 channels and is the controller that
++ * feeds the I2S and SPDIF transmit FIFOs.  DMAC5 is a separate crypto
++ * capable controller and is not handled here.
++ *
++ * Register map (from the Vita Development Wiki "DMAC" page):
++ *
++ *   +0x000 .. +0x7FF  16 channels, 0x80 bytes each
++ *   +0x900 + g * 8    interrupt gate g (channels 4g .. 4g+3)
++ *
++ * Per channel:
++ *   +0x00  src            source physical address
++ *   +0x04  dst            destination physical address
++ *   +0x08  len            transfer length, plus MOD_LEN fields
++ *   +0x0C  cmd            command, ORed with flags
++ *   +0x10  src_keyring_id
++ *   +0x14  iv             (crypto only)
++ *   +0x18  block_size     src[15:0], dst[31:16]
++ *   +0x1C  ctrl           1 = start, 0 = cancel
++ *   +0x20  chain_start    physical address of the first DMA tag
++ *   +0x24  stat           status
++ *   +0x28  intr_status    write back to clear
++ *   +0x2C  coherency_mask
++ *   +0x30  iv_coherency_mask
++ *   +0x34  set_ch
++ *
++ * The controller is not MMU aware: every address given to it is a physical
++ * address, and only the low 32 bits of an address are used.
++ *
++ * The DMAC4 reset and clock gate live in the Pervasive block and are
++ * secure-only registers, so this driver does not touch them.  It relies on
++ * the state left by the firmware and only maps the DMAC4 register window.
++ */
++
++#include <linux/bits.h>
++#include <linux/dma-mapping.h>
++#include <linux/dmaengine.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_dma.h>
++#include <linux/platform_device.h>
++#include <linux/slab.h>
++#include "virt-dma.h"
++
++#define VITA_DMAC4_NUM_CHANNELS		16
++#define VITA_DMAC4_CH_STRIDE		0x80
++#define VITA_DMAC4_GATE_BASE		0x900
++#define VITA_DMAC4_GATE_STRIDE		0x08
++#define VITA_DMAC4_NUM_GATES		4
++
++/* Per channel registers */
++#define VITA_DMAC4_SRC			0x00
++#define VITA_DMAC4_DST			0x04
++#define VITA_DMAC4_LEN			0x08
++#define VITA_DMAC4_CMD			0x0C
++#define VITA_DMAC4_SRC_KEYRING		0x10
++#define VITA_DMAC4_IV			0x14
++#define VITA_DMAC4_BLOCK_SIZE		0x18
++#define VITA_DMAC4_CTRL			0x1C
++#define VITA_DMAC4_CHAIN_START		0x20
++#define VITA_DMAC4_STAT			0x24
++#define VITA_DMAC4_INTR_STATUS		0x28
++#define VITA_DMAC4_COHERENCY		0x2C
++
++/* Gate registers, relative to VITA_DMAC4_GATE_BASE + group * 8 */
++#define VITA_DMAC4_GATE_ACTIVE		0x00
++#define VITA_DMAC4_GATE_MASK		0x04
++
++/* Command register: operation in the low nibble, flags in the upper bits */
++#define VITA_DMAC4_OP_COPY		0x00000000
++#define VITA_DMAC4_CMD_INTERRUPT	0x00001000
++#define VITA_DMAC4_CMD_COHERENT_SRC	0x01000000
++#define VITA_DMAC4_CMD_COHERENT_DST	0x02000000
++
++/* Modulo length encodings for the len register (0 = address advances) */
++#define VITA_DMAC4_MOD_LEN_SRC_SHIFT	24
++#define VITA_DMAC4_MOD_LEN_DST_SHIFT	28
++#define VITA_DMAC4_MOD_LEN_1_BYTE	0x1
++#define VITA_DMAC4_MOD_LEN_2_BYTES	0x2
++#define VITA_DMAC4_MOD_LEN_4_BYTES	0x3
++#define VITA_DMAC4_MOD_LEN_8_BYTES	0x4
++#define VITA_DMAC4_MOD_LEN_16_BYTES	0x5
++#define VITA_DMAC4_MOD_LEN_64_BYTES	0x6
++
++/* Status register */
++#define VITA_DMAC4_STAT_BUSY		BIT(0)
++#define VITA_DMAC4_STAT_ABORTED		BIT(1)
++#define VITA_DMAC4_STAT_READ_ERROR	BIT(16)
++#define VITA_DMAC4_STAT_WRITE_ERROR	BIT(17)
++#define VITA_DMAC4_STAT_CONFIG_ERROR	BIT(18)
++#define VITA_DMAC4_STAT_TAG_ERROR	BIT(19)
++#define VITA_DMAC4_STAT_ZERO_LEN_ERROR	BIT(20)
++#define VITA_DMAC4_STAT_ERROR_MASK					\
++	(VITA_DMAC4_STAT_ABORTED | VITA_DMAC4_STAT_READ_ERROR |	\
++	 VITA_DMAC4_STAT_WRITE_ERROR | VITA_DMAC4_STAT_CONFIG_ERROR |	\
++	 VITA_DMAC4_STAT_TAG_ERROR | VITA_DMAC4_STAT_ZERO_LEN_ERROR)
++
++struct vita_dmac4;
++
++struct vita_dmac4_desc {
++	struct virt_dma_desc vd;
++
++	dma_addr_t src;
++	dma_addr_t dst;
++	size_t len;
++	u32 cmd;
++	u32 block_size;
++	u32 len_mod;
++	enum dma_transfer_direction dir;
++
++	/* Cyclic transfers */
++	bool cyclic;
++	size_t period_len;
++	size_t num_periods;
++	size_t pos;
++};
++
++struct vita_dmac4_chan {
++	struct virt_dma_chan vc;
++
++	struct vita_dmac4 *dmac;
++	void __iomem *base;
++	unsigned int id;
++
++	struct dma_slave_config cfg;
++	struct vita_dmac4_desc *desc;
++};
++
++struct vita_dmac4 {
++	struct dma_device common;
++	struct device *dev;
++	void __iomem *regs;
++
++	struct vita_dmac4_chan *chan[VITA_DMAC4_NUM_CHANNELS];
++
++	/* One gate (interrupt group) per four channels */
++	int irq[VITA_DMAC4_NUM_GATES];
++	unsigned int gate_refs[VITA_DMAC4_NUM_GATES];
++	spinlock_t gate_lock;
++};
++
++static inline struct vita_dmac4_chan *to_vita_chan(struct dma_chan *chan)
++{
++	return container_of(chan, struct vita_dmac4_chan, vc.chan);
++}
++
++static inline struct vita_dmac4_desc *to_vita_desc(struct virt_dma_desc *vd)
++{
++	return container_of(vd, struct vita_dmac4_desc, vd);
++}
++
++static inline void __iomem *vita_dmac4_gate_base(struct vita_dmac4 *dmac,
++						 unsigned int group)
++{
++	return dmac->regs + VITA_DMAC4_GATE_BASE +
++	       group * VITA_DMAC4_GATE_STRIDE;
++}
++
++static void vita_dmac4_enable_irq(struct vita_dmac4 *dmac, unsigned int id)
++{
++	void __iomem *gate = vita_dmac4_gate_base(dmac, id / 4);
++	unsigned long flags;
++
++	spin_lock_irqsave(&dmac->gate_lock, flags);
++	if (dmac->gate_refs[id / 4]++ == 0)
++		writel(BIT(id % 4), gate + VITA_DMAC4_GATE_MASK);
++	spin_unlock_irqrestore(&dmac->gate_lock, flags);
++}
++
++static void vita_dmac4_disable_irq(struct vita_dmac4 *dmac, unsigned int id)
++{
++	void __iomem *gate = vita_dmac4_gate_base(dmac, id / 4);
++	unsigned long flags;
++
++	spin_lock_irqsave(&dmac->gate_lock, flags);
++	if (dmac->gate_refs[id / 4] && --dmac->gate_refs[id / 4] == 0)
++		writel(0, gate + VITA_DMAC4_GATE_MASK);
++	spin_unlock_irqrestore(&dmac->gate_lock, flags);
++}
++
++/*
++ * Program one transfer.  The controller latches the registers when ctrl is
++ * written, so the write order below does not matter.
++ */
++static void vita_dmac4_program(struct vita_dmac4_chan *ch,
++			       dma_addr_t src, dma_addr_t dst, size_t len,
++			       u32 cmd, u32 block_size, u32 len_mod)
++{
++	writel(lower_32_bits(src), ch->base + VITA_DMAC4_SRC);
++	writel(lower_32_bits(dst), ch->base + VITA_DMAC4_DST);
++	writel(((u32)len & 0xFFFFFF) | len_mod, ch->base + VITA_DMAC4_LEN);
++	writel(cmd, ch->base + VITA_DMAC4_CMD);
++	writel(block_size, ch->base + VITA_DMAC4_BLOCK_SIZE);
++	writel(1, ch->base + VITA_DMAC4_CTRL);
++}
++
++static void vita_dmac4_start_period(struct vita_dmac4_chan *ch,
++				    struct vita_dmac4_desc *desc)
++{
++	dma_addr_t src, dst;
++	size_t off = desc->pos * desc->period_len;
++
++	if (desc->dir == DMA_MEM_TO_DEV) {
++		src = desc->src + off;
++		dst = desc->dst;
++	} else {
++		src = desc->src;
++		dst = desc->dst + off;
++	}
++
++	vita_dmac4_program(ch, src, dst, desc->period_len, desc->cmd,
++			   desc->block_size, desc->len_mod);
++}
++
++static void vita_dmac4_start_next(struct vita_dmac4_chan *ch)
++{
++	struct virt_dma_desc *vd;
++	struct vita_dmac4_desc *desc;
++
++	vd = vchan_next_desc(&ch->vc);
++	if (!vd)
++		return;
++
++	desc = to_vita_desc(vd);
++	list_del(&vd->node);
++	ch->desc = desc;
++	desc->pos = 0;
++
++	vita_dmac4_enable_irq(ch->dmac, ch->id);
++
++	if (desc->cyclic)
++		vita_dmac4_start_period(ch, desc);
++	else
++		vita_dmac4_program(ch, desc->src, desc->dst, desc->len,
++				   desc->cmd, desc->block_size,
++				   desc->len_mod);
++}
++
++static irqreturn_t vita_dmac4_irq(int irq, void *data)
++{
++	struct vita_dmac4 *dmac = data;
++	unsigned int group = 0, id, i;
++	void __iomem *gate;
++	unsigned long flags;
++	u32 active, stat, ch_stat;
++
++	for (i = 0; i < VITA_DMAC4_NUM_GATES; i++) {
++		if (dmac->irq[i] == irq) {
++			group = i;
++			break;
++		}
++	}
++
++	gate = vita_dmac4_gate_base(dmac, group);
++	active = readl(gate + VITA_DMAC4_GATE_ACTIVE);
++	if (!active)
++		return IRQ_NONE;
++
++	/* Active bits are write-one-to-clear */
++	writel(active, gate + VITA_DMAC4_GATE_ACTIVE);
++
++	for (i = 0; i < 4; i++) {
++		struct vita_dmac4_chan *ch;
++		struct vita_dmac4_desc *desc;
++
++		if (!(active & BIT(i)))
++			continue;
++
++		id = group * 4 + i;
++		ch = dmac->chan[id];
++		if (!ch)
++			continue;
++
++		stat = readl(ch->base + VITA_DMAC4_INTR_STATUS);
++		if (stat)
++			writel(stat, ch->base + VITA_DMAC4_INTR_STATUS);
++
++		spin_lock_irqsave(&ch->vc.lock, flags);
++		desc = ch->desc;
++		if (!desc) {
++			spin_unlock_irqrestore(&ch->vc.lock, flags);
++			continue;
++		}
++
++		ch_stat = readl(ch->base + VITA_DMAC4_STAT);
++		if (ch_stat & VITA_DMAC4_STAT_ERROR_MASK) {
++			dev_err(dmac->dev,
++				"channel %u DMA error, stat %#x\n", id,
++				ch_stat);
++			ch->desc = NULL;
++			vchan_cookie_complete(&desc->vd);
++			vita_dmac4_disable_irq(dmac, id);
++			spin_unlock_irqrestore(&ch->vc.lock, flags);
++			continue;
++		}
++
++		if (desc->cyclic) {
++			desc->pos++;
++			if (desc->pos >= desc->num_periods)
++				desc->pos = 0;
++			vita_dmac4_start_period(ch, desc);
++			vchan_cyclic_callback(&desc->vd);
++		} else {
++			ch->desc = NULL;
++			vchan_cookie_complete(&desc->vd);
++			vita_dmac4_disable_irq(dmac, id);
++			vita_dmac4_start_next(ch);
++		}
++		spin_unlock_irqrestore(&ch->vc.lock, flags);
++	}
++
++	return IRQ_HANDLED;
++}
++
++static struct dma_async_tx_descriptor *
++vita_dmac4_prep_memcpy(struct dma_chan *chan, dma_addr_t dest, dma_addr_t src,
++		       size_t len, unsigned long flags)
++{
++	struct vita_dmac4_chan *ch = to_vita_chan(chan);
++	struct vita_dmac4_desc *desc;
++
++	if (upper_32_bits(src) || upper_32_bits(dest) || !len || len > 0xFFFFFF)
++		return NULL;
++
++	desc = kzalloc(sizeof(*desc), GFP_NOWAIT);
++	if (!desc)
++		return NULL;
++
++	desc->src = src;
++	desc->dst = dest;
++	desc->len = len;
++	desc->cmd = VITA_DMAC4_OP_COPY | VITA_DMAC4_CMD_INTERRUPT;
++
++	return vchan_tx_prep(&ch->vc, &desc->vd, flags);
++}
++
++static u32 vita_dmac4_mod_len(unsigned int addr_width)
++{
++	switch (addr_width) {
++	case DMA_SLAVE_BUSWIDTH_1_BYTE:
++		return VITA_DMAC4_MOD_LEN_1_BYTE;
++	case DMA_SLAVE_BUSWIDTH_2_BYTES:
++		return VITA_DMAC4_MOD_LEN_2_BYTES;
++	case DMA_SLAVE_BUSWIDTH_4_BYTES:
++		return VITA_DMAC4_MOD_LEN_4_BYTES;
++	case DMA_SLAVE_BUSWIDTH_8_BYTES:
++		return VITA_DMAC4_MOD_LEN_8_BYTES;
++	default:
++		return 0;
++	}
++}
++
++static struct dma_async_tx_descriptor *
++vita_dmac4_prep_slave_sg(struct dma_chan *chan, struct scatterlist *sgl,
++			 unsigned int sg_len,
++			 enum dma_transfer_direction dir, unsigned long flags,
++			 void *context)
++{
++	struct vita_dmac4_chan *ch = to_vita_chan(chan);
++	struct vita_dmac4_desc *desc;
++	struct scatterlist *sg;
++	dma_addr_t src = 0, dst = 0;
++	size_t len;
++
++	if (sg_len != 1)
++		return NULL;
++	if (dir != DMA_MEM_TO_DEV && dir != DMA_DEV_TO_MEM)
++		return NULL;
++	if (!ch->cfg.dst_addr && !ch->cfg.src_addr)
++		return NULL;
++
++	sg = sgl;
++	if (upper_32_bits(sg_dma_address(sg)))
++		return NULL;
++
++	if (dir == DMA_MEM_TO_DEV) {
++		src = sg_dma_address(sg);
++		dst = ch->cfg.dst_addr;
++	} else {
++		src = ch->cfg.src_addr;
++		dst = sg_dma_address(sg);
++	}
++	len = sg_dma_len(sg);
++	if (!len || len > 0xFFFFFF)
++		return NULL;
++
++	desc = kzalloc(sizeof(*desc), GFP_NOWAIT);
++	if (!desc)
++		return NULL;
++
++	desc->src = src;
++	desc->dst = dst;
++	desc->len = len;
++	desc->dir = dir;
++	desc->cmd = VITA_DMAC4_OP_COPY | VITA_DMAC4_CMD_INTERRUPT;
++	if (dir == DMA_MEM_TO_DEV)
++		desc->len_mod = vita_dmac4_mod_len(ch->cfg.dst_addr_width)
++				<< VITA_DMAC4_MOD_LEN_DST_SHIFT;
++	else
++		desc->len_mod = vita_dmac4_mod_len(ch->cfg.src_addr_width)
++				<< VITA_DMAC4_MOD_LEN_SRC_SHIFT;
++	desc->block_size = ((u32)len << 16) | (u32)len;
++
++	return vchan_tx_prep(&ch->vc, &desc->vd, flags);
++}
++
++static struct dma_async_tx_descriptor *
++vita_dmac4_prep_cyclic(struct dma_chan *chan, dma_addr_t buf_addr,
++		       size_t buf_len, size_t period_len,
++		       enum dma_transfer_direction dir, unsigned long flags)
++{
++	struct vita_dmac4_chan *ch = to_vita_chan(chan);
++	struct vita_dmac4_desc *desc;
++
++	if (dir != DMA_MEM_TO_DEV && dir != DMA_DEV_TO_MEM)
++		return NULL;
++	if (!buf_len || !period_len || (buf_len % period_len))
++		return NULL;
++	if (period_len > 0xFFFFFF || upper_32_bits(buf_addr))
++		return NULL;
++	if (dir == DMA_MEM_TO_DEV && !ch->cfg.dst_addr)
++		return NULL;
++	if (dir == DMA_DEV_TO_MEM && !ch->cfg.src_addr)
++		return NULL;
++
++	desc = kzalloc(sizeof(*desc), GFP_NOWAIT);
++	if (!desc)
++		return NULL;
++
++	desc->cyclic = true;
++	desc->dir = dir;
++	desc->period_len = period_len;
++	desc->num_periods = buf_len / period_len;
++	desc->cmd = VITA_DMAC4_OP_COPY | VITA_DMAC4_CMD_INTERRUPT;
++	if (dir == DMA_MEM_TO_DEV) {
++		desc->src = buf_addr;
++		desc->dst = ch->cfg.dst_addr;
++		desc->len_mod = vita_dmac4_mod_len(ch->cfg.dst_addr_width)
++				<< VITA_DMAC4_MOD_LEN_DST_SHIFT;
++	} else {
++		desc->src = ch->cfg.src_addr;
++		desc->dst = buf_addr;
++		desc->len_mod = vita_dmac4_mod_len(ch->cfg.src_addr_width)
++				<< VITA_DMAC4_MOD_LEN_SRC_SHIFT;
++	}
++	desc->block_size = ((u32)period_len << 16) | (u32)period_len;
++
++	return vchan_tx_prep(&ch->vc, &desc->vd, flags);
++}
++
++static int vita_dmac4_slave_config(struct dma_chan *chan,
++				   struct dma_slave_config *cfg)
++{
++	struct vita_dmac4_chan *ch = to_vita_chan(chan);
++
++	memcpy(&ch->cfg, cfg, sizeof(*cfg));
++	return 0;
++}
++
++static int vita_dmac4_terminate_all(struct dma_chan *chan)
++{
++	struct vita_dmac4_chan *ch = to_vita_chan(chan);
++	unsigned long flags;
++	LIST_HEAD(head);
++
++	spin_lock_irqsave(&ch->vc.lock, flags);
++	writel(0, ch->base + VITA_DMAC4_CTRL);
++	if (ch->desc) {
++		/* The running descriptor is not on any list. */
++		list_add_tail(&ch->desc->vd.node, &head);
++		ch->desc = NULL;
++	}
++	vchan_get_all_descriptors(&ch->vc, &head);
++	vita_dmac4_disable_irq(ch->dmac, ch->id);
++	spin_unlock_irqrestore(&ch->vc.lock, flags);
++
++	vchan_dma_desc_free_list(&ch->vc, &head);
++	return 0;
++}
++
++static void vita_dmac4_synchronize(struct dma_chan *chan)
++{
++	struct vita_dmac4_chan *ch = to_vita_chan(chan);
++
++	vchan_synchronize(&ch->vc);
++}
++
++static void vita_dmac4_issue_pending(struct dma_chan *chan)
++{
++	struct vita_dmac4_chan *ch = to_vita_chan(chan);
++	unsigned long flags;
++
++	spin_lock_irqsave(&ch->vc.lock, flags);
++	vchan_issue_pending(&ch->vc);
++	if (!ch->desc)
++		vita_dmac4_start_next(ch);
++	spin_unlock_irqrestore(&ch->vc.lock, flags);
++}
++
++static enum dma_status
++vita_dmac4_tx_status(struct dma_chan *chan, dma_cookie_t cookie,
++		     struct dma_tx_state *txstate)
++{
++	return dma_cookie_status(chan, cookie, txstate);
++}
++
++static void vita_dmac4_free_desc(struct virt_dma_desc *vd)
++{
++	kfree(to_vita_desc(vd));
++}
++
++static int vita_dmac4_alloc_chan_resources(struct dma_chan *chan)
++{
++	return 0;
++}
++
++static void vita_dmac4_free_chan_resources(struct dma_chan *chan)
++{
++	vita_dmac4_terminate_all(chan);
++}
++
++static struct dma_chan *vita_dmac4_of_xlate(struct of_phandle_args *dma_spec,
++					    struct of_dma *ofdma)
++{
++	struct vita_dmac4 *dmac = ofdma->of_dma_data;
++	unsigned int id = dma_spec->args[0];
++
++	if (id >= VITA_DMAC4_NUM_CHANNELS)
++		return NULL;
++
++	return dma_get_slave_channel(&dmac->chan[id]->vc.chan);
++}
++
++static int vita_dmac4_probe(struct platform_device *pdev)
++{
++	struct vita_dmac4 *dmac;
++	struct dma_device *dma;
++	unsigned int i;
++	int ret;
++
++	dmac = devm_kzalloc(&pdev->dev, sizeof(*dmac), GFP_KERNEL);
++	if (!dmac)
++		return -ENOMEM;
++
++	dmac->dev = &pdev->dev;
++	spin_lock_init(&dmac->gate_lock);
++
++	dmac->regs = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(dmac->regs))
++		return PTR_ERR(dmac->regs);
++
++	for (i = 0; i < VITA_DMAC4_NUM_GATES; i++)
++		dmac->irq[i] = platform_get_irq_optional(pdev, i);
++
++	dma = &dmac->common;
++	dma->dev = &pdev->dev;
++	dma->copy_align = DMAENGINE_ALIGN_4_BYTES;
++	dma_cap_set(DMA_MEMCPY, dma->cap_mask);
++	dma_cap_set(DMA_SLAVE, dma->cap_mask);
++	dma_cap_set(DMA_CYCLIC, dma->cap_mask);
++	dma->src_addr_widths = BIT(DMA_SLAVE_BUSWIDTH_4_BYTES);
++	dma->dst_addr_widths = BIT(DMA_SLAVE_BUSWIDTH_4_BYTES);
++	dma->directions = BIT(DMA_MEM_TO_DEV) | BIT(DMA_DEV_TO_MEM) |
++			   BIT(DMA_MEM_TO_MEM);
++	dma->max_burst = 16;
++	dma->chancnt = VITA_DMAC4_NUM_CHANNELS;
++	dma_set_max_seg_size(&pdev->dev, 0xFFFFFF);
++
++	dma->device_alloc_chan_resources = vita_dmac4_alloc_chan_resources;
++	dma->device_free_chan_resources = vita_dmac4_free_chan_resources;
++	dma->device_prep_dma_memcpy = vita_dmac4_prep_memcpy;
++	dma->device_prep_slave_sg = vita_dmac4_prep_slave_sg;
++	dma->device_prep_dma_cyclic = vita_dmac4_prep_cyclic;
++	dma->device_config = vita_dmac4_slave_config;
++	dma->device_terminate_all = vita_dmac4_terminate_all;
++	dma->device_synchronize = vita_dmac4_synchronize;
++	dma->device_tx_status = vita_dmac4_tx_status;
++	dma->device_issue_pending = vita_dmac4_issue_pending;
++
++	INIT_LIST_HEAD(&dma->channels);
++
++	for (i = 0; i < VITA_DMAC4_NUM_CHANNELS; i++) {
++		struct vita_dmac4_chan *ch;
++
++		ch = devm_kzalloc(&pdev->dev, sizeof(*ch), GFP_KERNEL);
++		if (!ch)
++			return -ENOMEM;
++
++		ch->dmac = dmac;
++		ch->id = i;
++		ch->base = dmac->regs + i * VITA_DMAC4_CH_STRIDE;
++
++		ch->vc.desc_free = vita_dmac4_free_desc;
++		vchan_init(&ch->vc, dma);
++
++		ch->vc.chan.private = ch;
++		ch->vc.chan.name = devm_kasprintf(&pdev->dev, GFP_KERNEL,
++						  "vita-dmac4-ch%u", i);
++		dmac->chan[i] = ch;
++	}
++
++	for (i = 0; i < VITA_DMAC4_NUM_GATES; i++) {
++		if (dmac->irq[i] <= 0)
++			continue;
++
++		ret = devm_request_irq(&pdev->dev, dmac->irq[i],
++				       vita_dmac4_irq, 0,
++				       dev_name(&pdev->dev), dmac);
++		if (ret)
++			return dev_err_probe(&pdev->dev, ret,
++					     "failed to request IRQ %d\n",
++					     dmac->irq[i]);
++	}
++
++	ret = dma_async_device_register(dma);
++	if (ret) {
++		dev_err(&pdev->dev, "failed to register DMA device: %d\n", ret);
++		return ret;
++	}
++
++	ret = of_dma_controller_register(pdev->dev.of_node,
++					 vita_dmac4_of_xlate, dmac);
++	if (ret < 0) {
++		dma_async_device_unregister(dma);
++		return ret;
++	}
++
++	platform_set_drvdata(pdev, dmac);
++
++	dev_info(&pdev->dev,
++		 "DMAC4 ready: 16 channels, IRQs %d/%d/%d/%d\n",
++		 dmac->irq[0], dmac->irq[1], dmac->irq[2], dmac->irq[3]);
++
++	return 0;
++}
++
++static void vita_dmac4_remove(struct platform_device *pdev)
++{
++	struct vita_dmac4 *dmac = platform_get_drvdata(pdev);
++
++	of_dma_controller_free(pdev->dev.of_node);
++	dma_async_device_unregister(&dmac->common);
++}
++
++static const struct of_device_id vita_dmac4_of_match[] = {
++	{ .compatible = "vita,dmac4" },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, vita_dmac4_of_match);
++
++static struct platform_driver vita_dmac4_driver = {
++	.probe = vita_dmac4_probe,
++	.remove = vita_dmac4_remove,
++	.driver = {
++		.name = "vita-dmac4",
++		.of_match_table = vita_dmac4_of_match,
++	},
++};
++module_platform_driver(vita_dmac4_driver);
++
++MODULE_AUTHOR("LinuxOnVita contributors");
++MODULE_DESCRIPTION("PlayStation Vita DMAC4 DMA controller driver");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/mfd/vita-syscon.c b/drivers/mfd/vita-syscon.c
+index d616ccd..168da6b 100644
+--- a/drivers/mfd/vita-syscon.c
++++ b/drivers/mfd/vita-syscon.c
+@@ -62,6 +62,8 @@ void __weak sdhci_vita_trigger_rescan(int bus_index)
+ #define CLOCKGEN_REG_CLOCK		1
+ #define CLOCKGEN_CMD_REG(n)		((u8)((n) - 128))  /* reg 1 -> 0x81 */
+ #define CLOCKGEN_WLANBT_BIT		BIT(3)
++#define CLOCKGEN_AUDIOFREQ_BIT		BIT(0)	/* 0=44100, 1=48000 */
++#define CLOCKGEN_AUDIOCLK_BIT		BIT(4)
+ 
+ /*
+  * Read a single clockgen register using the CY27040 protocol.
+@@ -154,6 +156,67 @@ static int vita_clockgen_wlanbt_disable(struct vita_syscon *syscon)
+ 	return vita_clockgen_write_reg(syscon, CLOCKGEN_REG_CLOCK, reg_val);
+ }
+ 
++
++/*
++ * Audio clock control: enable or disable the AudioClk output of the
++ * P1P40167 clockgen.  The WM1803E codec needs this clock to start.
++ * The clockgen outputs 24.576 MHz for the 48 kHz family and 22.5792 MHz
++ * for the 44.1 kHz family.
++ */
++int vita_syscon_audio_clk_enable(struct vita_syscon *syscon, bool freq_48k)
++{
++	u8 reg_val;
++	int ret;
++
++	ret = vita_clockgen_read_reg(syscon, CLOCKGEN_REG_CLOCK, &reg_val);
++	if (ret)
++		return ret;
++
++	reg_val |= CLOCKGEN_AUDIOCLK_BIT;
++	if (freq_48k)
++		reg_val |= CLOCKGEN_AUDIOFREQ_BIT;
++	else
++		reg_val &= ~CLOCKGEN_AUDIOFREQ_BIT;
++
++	ret = vita_clockgen_write_reg(syscon, CLOCKGEN_REG_CLOCK, reg_val);
++	if (ret)
++		return ret;
++
++	ret = vita_clockgen_read_reg(syscon, CLOCKGEN_REG_CLOCK, &reg_val);
++	if (ret)
++		return ret;
++
++	if (!(reg_val & CLOCKGEN_AUDIOCLK_BIT)) {
++		dev_err(syscon->dev, "clockgen: AudioClk bit did not stick\n");
++		return -EIO;
++	}
++
++	dev_info(syscon->dev, "clockgen: AudioClk enabled (%s)\n",
++		 freq_48k ? "48 kHz" : "44.1 kHz");
++	return 0;
++}
++EXPORT_SYMBOL_GPL(vita_syscon_audio_clk_enable);
++
++int vita_syscon_audio_clk_disable(struct vita_syscon *syscon)
++{
++	u8 reg_val;
++	int ret;
++
++	ret = vita_clockgen_read_reg(syscon, CLOCKGEN_REG_CLOCK, &reg_val);
++	if (ret)
++		return ret;
++
++	reg_val &= ~CLOCKGEN_AUDIOCLK_BIT;
++
++	ret = vita_clockgen_write_reg(syscon, CLOCKGEN_REG_CLOCK, reg_val);
++	if (ret)
++		return ret;
++
++	dev_info(syscon->dev, "clockgen: AudioClk disabled\n");
++	return 0;
++}
++EXPORT_SYMBOL_GPL(vita_syscon_audio_clk_disable);
++
+ /*
+  * Exported WLAN power helpers — used by the pwrseq-vita-wlan driver.
+  * These wrap the clockgen I2C and Ernie SPI sequences so that the
+@@ -325,8 +388,46 @@ static ssize_t wlan_power_store(struct device *dev,
+ 
+ static DEVICE_ATTR_RW(wlan_power);
+ 
++static ssize_t audio_clk_show(struct device *dev,
++			      struct device_attribute *attr, char *buf)
++{
++	struct vita_syscon *syscon = dev_get_drvdata(dev);
++	u8 reg_val;
++	int ret;
++
++	ret = vita_clockgen_read_reg(syscon, CLOCKGEN_REG_CLOCK, &reg_val);
++	if (ret)
++		return ret;
++
++	return sysfs_emit(buf, "%d\n", !!(reg_val & CLOCKGEN_AUDIOCLK_BIT));
++}
++
++static ssize_t audio_clk_store(struct device *dev,
++			       struct device_attribute *attr,
++			       const char *buf, size_t count)
++{
++	struct vita_syscon *syscon = dev_get_drvdata(dev);
++	unsigned int val;
++	int ret;
++
++	ret = kstrtouint(buf, 0, &val);
++	if (ret)
++		return ret;
++
++	if (val)
++		ret = vita_syscon_audio_clk_enable(syscon, true);
++	else
++		ret = vita_syscon_audio_clk_disable(syscon);
++
++	return ret ? ret : count;
++}
++
++static DEVICE_ATTR_RW(audio_clk);
++
++
+ static struct attribute *vita_syscon_attrs[] = {
+ 	&dev_attr_wlan_power.attr,
++	&dev_attr_audio_clk.attr,
+ 	NULL,
+ };
+ ATTRIBUTE_GROUPS(vita_syscon);
+diff --git a/include/linux/mfd/vita-syscon.h b/include/linux/mfd/vita-syscon.h
+index 0e8129e..67d23df 100644
+--- a/include/linux/mfd/vita-syscon.h
++++ b/include/linux/mfd/vita-syscon.h
+@@ -60,4 +60,8 @@ void sdhci_vita_trigger_rescan(int bus_index);
+ int vita_syscon_wlan_power_on(struct vita_syscon *syscon);
+ int vita_syscon_wlan_power_off(struct vita_syscon *syscon);
+ 
++/* Audio clock helpers: AudioClk from the P1P40167 clockgen */
++int vita_syscon_audio_clk_enable(struct vita_syscon *syscon, bool freq_48k);
++int vita_syscon_audio_clk_disable(struct vita_syscon *syscon);
++
+ #endif /*  __LINUX_MFD_VITA_SYSCON_H */
+diff --git a/sound/soc/Kconfig b/sound/soc/Kconfig
+index e87bd15..18473c5 100644
+--- a/sound/soc/Kconfig
++++ b/sound/soc/Kconfig
+@@ -125,6 +125,7 @@ source "sound/soc/xtensa/Kconfig"
+ 
+ # Supported codecs
+ source "sound/soc/codecs/Kconfig"
++source "sound/soc/vita/Kconfig"
+ 
+ source "sound/soc/sdw_utils/Kconfig"
+ 
+diff --git a/sound/soc/Makefile b/sound/soc/Makefile
+index 775bb38..afdf265 100644
+--- a/sound/soc/Makefile
++++ b/sound/soc/Makefile
+@@ -76,3 +76,4 @@ obj-$(CONFIG_SND_SOC)	+= ux500/
+ obj-$(CONFIG_SND_SOC)	+= xilinx/
+ obj-$(CONFIG_SND_SOC)	+= xtensa/
+ obj-$(CONFIG_SND_SOC)	+= sdw_utils/
++obj-$(CONFIG_SND_SOC_VITA) += vita/
+diff --git a/sound/soc/vita/Kconfig b/sound/soc/vita/Kconfig
+new file mode 100644
+index 0000000..bf33eb9
+--- /dev/null
++++ b/sound/soc/vita/Kconfig
+@@ -0,0 +1,13 @@
++# SPDX-License-Identifier: GPL-2.0-only
++config SND_SOC_VITA
++	tristate "PlayStation Vita / PS TV audio"
++	depends on (ARCH_VITA || COMPILE_TEST) && SND_SOC
++	select SND_SOC_WM8962
++	select SND_SOC_SPDIF
++	select SND_SOC_GENERIC_DMAENGINE_PCM
++	select DMA_VITA_DMAC4
++	help
++	  Say Y or M here to add audio support for the PlayStation Vita
++	  (WM1803E / WM1804E codec over Kermit I2S) and the PlayStation TV
++	  (Kermit SPDIF to the ADV7533 HDMI transmitter).  Sample data is
++	  moved by the DMAC4 DMA controller.
+diff --git a/sound/soc/vita/Makefile b/sound/soc/vita/Makefile
+new file mode 100644
+index 0000000..45f2e7c
+--- /dev/null
++++ b/sound/soc/vita/Makefile
+@@ -0,0 +1,2 @@
++# SPDX-License-Identifier: GPL-2.0-only
++obj-$(CONFIG_SND_SOC_VITA) += vita-i2s.o vita-spdif.o vita-audio.o
+diff --git a/sound/soc/vita/vita-audio.c b/sound/soc/vita/vita-audio.c
+new file mode 100644
+index 0000000..f07cf52
+--- /dev/null
++++ b/sound/soc/vita/vita-audio.c
+@@ -0,0 +1,232 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * PlayStation Vita / PlayStation TV audio machine driver
++ *
++ * Binds the Kermit I2S or SPDIF transmit block to the on-board codec.  The
++ * Vita 1000 / 2000 use a Wolfson WM1803E or WM1804E on I2C0 address 0x1A;
++ * its registers match the WM8962, so the mainline wm8962 driver drives it.
++ * The PS TV sends SPDIF to the ADV7533 HDMI transmitter.
++ *
++ * Both links are described in the device tree.  A link is registered only
++ * when its CPU DAI node and codec node are present, so one kernel image
++ * works on both console families.
++ *
++ * The audio reference clock (AudioClk) comes from the P1P40167 clockgen and
++ * is switched on through the syscon driver.
++ */
++
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_platform.h>
++#include <linux/platform_device.h>
++#include <linux/types.h>
++#include <linux/mfd/vita-syscon.h>
++#include <sound/soc.h>
++
++/*
++ * One entry per possible audio link.  The device tree phandles are looked up
++ * at probe time, so a console only gets the links it actually has.
++ */
++struct vita_audio_link {
++	const char *name;
++	const char *stream_name;
++	const char *cpu_prop;
++	const char *codec_prop;
++	const char *cpu_dai_name;
++	const char *codec_dai_name;
++};
++
++static const struct vita_audio_link vita_audio_links[] = {
++	{
++		.name = "WM1803",
++		.stream_name = "Playback",
++		.cpu_prop = "audio-cpu",
++		.codec_prop = "audio-codec",
++		.cpu_dai_name = "vita-i2s",
++		.codec_dai_name = "wm8962",
++	},
++	{
++		.name = "ADV7533",
++		.stream_name = "HDMI Playback",
++		.cpu_prop = "spdif-cpu",
++		.codec_prop = "spdif-codec",
++		.cpu_dai_name = "vita-spdif",
++		.codec_dai_name = "dit-hifi",
++	},
++};
++
++struct vita_audio_card {
++	struct vita_syscon *syscon;
++	bool audio_clk_enabled;
++
++	struct snd_soc_dai_link *links;
++	struct snd_soc_dai_link_component *cpus;
++	struct snd_soc_dai_link_component *platforms;
++	struct snd_soc_dai_link_component *codecs;
++	unsigned int num_links;
++};
++
++static void vita_audio_put_links(struct vita_audio_card *priv)
++{
++	unsigned int i;
++
++	for (i = 0; i < priv->num_links; i++) {
++		/* The platform component shares the CPU phandle reference. */
++		of_node_put(priv->cpus[i].of_node);
++		of_node_put(priv->codecs[i].of_node);
++	}
++
++	priv->num_links = 0;
++}
++
++static int vita_audio_build_links(struct vita_audio_card *priv,
++				  struct device *dev)
++{
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(vita_audio_links); i++) {
++		const struct vita_audio_link *spec = &vita_audio_links[i];
++		struct snd_soc_dai_link *link = &priv->links[priv->num_links];
++		struct device_node *cpu_np, *codec_np;
++
++		cpu_np = of_parse_phandle(dev->of_node, spec->cpu_prop, 0);
++		if (!cpu_np)
++			continue;
++
++		if (!of_device_is_available(cpu_np)) {
++			of_node_put(cpu_np);
++			continue;
++		}
++
++		codec_np = of_parse_phandle(dev->of_node, spec->codec_prop, 0);
++		if (!codec_np) {
++			of_node_put(cpu_np);
++			continue;
++		}
++
++		priv->cpus[priv->num_links].of_node = cpu_np;
++		priv->cpus[priv->num_links].dai_name = spec->cpu_dai_name;
++		priv->platforms[priv->num_links].of_node = cpu_np;
++		priv->codecs[priv->num_links].of_node = codec_np;
++		priv->codecs[priv->num_links].dai_name = spec->codec_dai_name;
++
++		link->name = spec->name;
++		link->stream_name = spec->stream_name;
++		link->cpus = &priv->cpus[priv->num_links];
++		link->num_cpus = 1;
++		link->platforms = &priv->platforms[priv->num_links];
++		link->num_platforms = 1;
++		link->codecs = &priv->codecs[priv->num_links];
++		link->num_codecs = 1;
++		link->dai_fmt = SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_CBC_CFC |
++				SND_SOC_DAIFMT_NB_NF;
++
++		priv->num_links++;
++	}
++
++	return priv->num_links ? 0 : -ENODEV;
++}
++
++static int vita_audio_probe(struct platform_device *pdev)
++{
++	struct snd_soc_card *card;
++	struct vita_audio_card *priv;
++	struct device_node *syscon_np;
++	struct platform_device *syscon_pdev;
++	unsigned int count;
++	int ret;
++
++	count = ARRAY_SIZE(vita_audio_links);
++
++	priv = devm_kzalloc(&pdev->dev, sizeof(*priv), GFP_KERNEL);
++	if (!priv)
++		return -ENOMEM;
++
++	priv->links = devm_kcalloc(&pdev->dev, count, sizeof(*priv->links),
++				   GFP_KERNEL);
++	priv->cpus = devm_kcalloc(&pdev->dev, count, sizeof(*priv->cpus),
++				  GFP_KERNEL);
++	priv->platforms = devm_kcalloc(&pdev->dev, count,
++				       sizeof(*priv->platforms), GFP_KERNEL);
++	priv->codecs = devm_kcalloc(&pdev->dev, count, sizeof(*priv->codecs),
++				    GFP_KERNEL);
++	if (!priv->links || !priv->cpus || !priv->platforms || !priv->codecs)
++		return -ENOMEM;
++
++	card = devm_kzalloc(&pdev->dev, sizeof(*card), GFP_KERNEL);
++	if (!card)
++		return -ENOMEM;
++
++	ret = vita_audio_build_links(priv, &pdev->dev);
++	if (ret)
++		return dev_err_probe(&pdev->dev, ret,
++				     "no audio link described in the device tree\n");
++
++	card->dev = &pdev->dev;
++	card->name = "Vita-Sound";
++	card->owner = THIS_MODULE;
++	card->dai_link = priv->links;
++	card->num_links = priv->num_links;
++
++	syscon_np = of_parse_phandle(pdev->dev.of_node, "vita,syscon", 0);
++	if (syscon_np) {
++		syscon_pdev = of_find_device_by_node(syscon_np);
++		if (syscon_pdev)
++			priv->syscon = dev_get_drvdata(&syscon_pdev->dev);
++		of_node_put(syscon_np);
++	}
++
++	if (priv->syscon) {
++		ret = vita_syscon_audio_clk_enable(priv->syscon, true);
++		if (ret) {
++			vita_audio_put_links(priv);
++			return dev_err_probe(&pdev->dev, ret,
++					     "cannot enable the audio clock\n");
++		}
++		priv->audio_clk_enabled = true;
++	}
++
++	platform_set_drvdata(pdev, priv);
++
++	ret = devm_snd_soc_register_card(&pdev->dev, card);
++	if (ret) {
++		if (priv->audio_clk_enabled)
++			vita_syscon_audio_clk_disable(priv->syscon);
++		vita_audio_put_links(priv);
++		return dev_err_probe(&pdev->dev, ret,
++				     "cannot register the sound card\n");
++	}
++
++	dev_info(&pdev->dev, "%u audio link(s) registered\n", priv->num_links);
++	return 0;
++}
++
++static void vita_audio_remove(struct platform_device *pdev)
++{
++	struct vita_audio_card *priv = platform_get_drvdata(pdev);
++
++	if (priv->audio_clk_enabled)
++		vita_syscon_audio_clk_disable(priv->syscon);
++
++	vita_audio_put_links(priv);
++}
++
++static const struct of_device_id vita_audio_of_match[] = {
++	{ .compatible = "vita,vita-audio" },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, vita_audio_of_match);
++
++static struct platform_driver vita_audio_driver = {
++	.probe = vita_audio_probe,
++	.remove = vita_audio_remove,
++	.driver = {
++		.name = "vita-audio",
++		.of_match_table = vita_audio_of_match,
++	},
++};
++module_platform_driver(vita_audio_driver);
++
++MODULE_AUTHOR("LinuxOnVita contributors");
++MODULE_DESCRIPTION("PlayStation Vita / PS TV audio machine driver");
++MODULE_LICENSE("GPL");
+diff --git a/sound/soc/vita/vita-i2s.c b/sound/soc/vita/vita-i2s.c
+new file mode 100644
+index 0000000..fc9ed27
+--- /dev/null
++++ b/sound/soc/vita/vita-i2s.c
+@@ -0,0 +1,327 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * PlayStation Vita Kermit I2S controller (baseline)
++ *
++ * The Vita SoC has eight I2S blocks at 0xE0420000 .. 0xE0490000 (I2S4 and
++ * I2S5 are swapped in the memory map: I2S5 is at 0xE0460000 and I2S4 at
++ * 0xE0470000).  VitaOS streams PCM into the transmit FIFO of one of them
++ * with DMAC4; the codec (WM1803E / WM1804E, register compatible with the
++ * WM8962) is the I2S slave.
++ *
++ * The internal register map of the I2S block is not public.  This baseline
++ * therefore does not reprogram the block.  It:
++ *   - takes the block out of reset and enables its Pervasive clock gate,
++ *   - dumps the first 64 registers for reverse engineering,
++ *   - registers a DAI and a dmaengine PCM, so that DMAC4 can push sample
++ *     data into the transmit FIFO at the offset given in the device tree.
++ *
++ * On a console that boots Linux after VitaOS has configured audio, the I2S
++ * format and clocks are still programmed and this path can produce sound.
++ * If the console boots cold, the FIFO offset and format must be filled in
++ * from the register dump first.
++ */
++
++#include <linux/clk.h>
++#include <linux/dma-mapping.h>
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/reset.h>
++#include <sound/dmaengine_pcm.h>
++#include <sound/pcm_params.h>
++#include <sound/soc.h>
++
++#define VITA_I2S_DUMP_REGS	64
++#define VITA_I2S_GATE_OFFSET	0xC0
++
++struct vita_i2s {
++	struct device *dev;
++	void __iomem *regs;
++	void __iomem *gate;
++	unsigned int index;
++	unsigned int tx_fifo_offset;
++	dma_addr_t tx_fifo_addr;
++	struct reset_control *rst;
++	struct clk *mclk;
++	struct snd_dmaengine_dai_dma_data playback_dma;
++};
++
++static int vita_i2s_dai_probe(struct snd_soc_dai *dai)
++{
++	struct vita_i2s *i2s = dev_get_drvdata(dai->dev);
++
++	snd_soc_dai_init_dma_data(dai, &i2s->playback_dma, NULL);
++	return 0;
++}
++
++static int vita_i2s_set_fmt(struct snd_soc_dai *dai, unsigned int fmt)
++{
++	switch (fmt & SND_SOC_DAIFMT_FORMAT_MASK) {
++	case SND_SOC_DAIFMT_I2S:
++	case SND_SOC_DAIFMT_LEFT_J:
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	/* The SoC is the bit clock and frame clock provider. */
++	switch (fmt & SND_SOC_DAIFMT_CLOCK_PROVIDER_MASK) {
++	case SND_SOC_DAIFMT_CBC_CFC:
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++static int vita_i2s_hw_params(struct snd_pcm_substream *substream,
++			      struct snd_pcm_hw_params *params,
++			      struct snd_soc_dai *dai)
++{
++	struct vita_i2s *i2s = dev_get_drvdata(dai->dev);
++	unsigned int rate = params_rate(params);
++
++	/*
++	 * The audio reference clock comes from the P1P40167 clockgen and is
++	 * either 24.576 MHz (48 kHz family) or 22.5792 MHz (44.1 kHz family).
++	 * Both families are allowed here.
++	 */
++	if (rate < 8000 || rate > 48000)
++		return -EINVAL;
++
++	i2s->playback_dma.addr = i2s->tx_fifo_addr;
++
++	return 0;
++}
++
++static int vita_i2s_trigger(struct snd_pcm_substream *substream, int cmd,
++			    struct snd_soc_dai *dai)
++{
++	switch (cmd) {
++	case SNDRV_PCM_TRIGGER_START:
++	case SNDRV_PCM_TRIGGER_RESUME:
++	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
++	case SNDRV_PCM_TRIGGER_STOP:
++	case SNDRV_PCM_TRIGGER_SUSPEND:
++	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
++		/*
++		 * The baseline leaves the block's own enable bits alone.  The
++		 * DMA channel is started and stopped by the PCM core.
++		 */
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++static const struct snd_soc_dai_ops vita_i2s_dai_ops = {
++	.probe = vita_i2s_dai_probe,
++	.set_fmt = vita_i2s_set_fmt,
++	.hw_params = vita_i2s_hw_params,
++	.trigger = vita_i2s_trigger,
++};
++
++static struct snd_soc_dai_driver vita_i2s_dai = {
++	.name = "vita-i2s",
++	.playback = {
++		.stream_name = "Playback",
++		.channels_min = 1,
++		.channels_max = 2,
++		.rates = SNDRV_PCM_RATE_44100 | SNDRV_PCM_RATE_48000,
++		.formats = SNDRV_PCM_FMTBIT_S16_LE,
++	},
++	.ops = &vita_i2s_dai_ops,
++	.symmetric_rate = 1,
++};
++
++static const struct snd_soc_component_driver vita_i2s_component = {
++	.name = "vita-i2s",
++	.legacy_dai_naming = 1,
++};
++
++static const struct snd_pcm_hardware vita_i2s_pcm_hardware = {
++	.info = SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_MMAP_VALID |
++		SNDRV_PCM_INFO_INTERLEAVED | SNDRV_PCM_INFO_BLOCK_TRANSFER |
++		SNDRV_PCM_INFO_PAUSE | SNDRV_PCM_INFO_RESUME,
++	.formats = SNDRV_PCM_FMTBIT_S16_LE,
++	.rates = SNDRV_PCM_RATE_44100 | SNDRV_PCM_RATE_48000,
++	.rate_min = 8000,
++	.rate_max = 48000,
++	.channels_min = 1,
++	.channels_max = 2,
++	.buffer_bytes_max = 256 * 1024,
++	.period_bytes_min = 256,
++	.period_bytes_max = 64 * 1024,
++	.periods_min = 2,
++	.periods_max = 128,
++};
++
++static const struct snd_dmaengine_pcm_config vita_i2s_pcm_config = {
++	.pcm_hardware = &vita_i2s_pcm_hardware,
++	.prealloc_buffer_size = 128 * 1024,
++};
++
++static void vita_i2s_gate_enable(struct vita_i2s *i2s, bool enable)
++{
++	if (!i2s->gate)
++		return;
++
++	if (enable)
++		writel(readl(i2s->gate + VITA_I2S_GATE_OFFSET +
++			     i2s->index * 4) | 1,
++		       i2s->gate + VITA_I2S_GATE_OFFSET + i2s->index * 4);
++	else
++		writel(readl(i2s->gate + VITA_I2S_GATE_OFFSET +
++			     i2s->index * 4) & ~1,
++		       i2s->gate + VITA_I2S_GATE_OFFSET + i2s->index * 4);
++}
++
++static void vita_i2s_dump(struct vita_i2s *i2s)
++{
++	unsigned int i;
++	u32 line[4];
++
++	dev_info(i2s->dev, "I2S%u register dump (unverified map):\n",
++		 i2s->index);
++	for (i = 0; i < VITA_I2S_DUMP_REGS; i += 4) {
++		line[0] = readl(i2s->regs + (i + 0) * 4);
++		line[1] = readl(i2s->regs + (i + 1) * 4);
++		line[2] = readl(i2s->regs + (i + 2) * 4);
++		line[3] = readl(i2s->regs + (i + 3) * 4);
++		dev_info(i2s->dev, "  +%02x: %08x %08x %08x %08x\n",
++			 i * 4, line[0], line[1], line[2], line[3]);
++	}
++}
++
++static int vita_i2s_probe(struct platform_device *pdev)
++{
++	struct vita_i2s *i2s;
++	struct resource *res;
++	resource_size_t fifo_phys;
++	int ret;
++
++	i2s = devm_kzalloc(&pdev->dev, sizeof(*i2s), GFP_KERNEL);
++	if (!i2s)
++		return -ENOMEM;
++
++	i2s->dev = &pdev->dev;
++
++	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++	if (!res)
++		return -ENODEV;
++
++	i2s->regs = devm_ioremap_resource(&pdev->dev, res);
++	if (IS_ERR(i2s->regs))
++		return PTR_ERR(i2s->regs);
++
++	/* DMAC4 is not MMU aware, so the FIFO address must be physical. */
++	fifo_phys = res->start;
++
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "gate");
++	if (res) {
++		i2s->gate = devm_ioremap_resource(&pdev->dev, res);
++		if (IS_ERR(i2s->gate))
++			return PTR_ERR(i2s->gate);
++	}
++
++	ret = device_property_read_u32(&pdev->dev, "vita,i2s-index",
++				       &i2s->index);
++	if (ret)
++		i2s->index = 0;
++
++	ret = device_property_read_u32(&pdev->dev, "vita,tx-fifo-offset",
++				       &i2s->tx_fifo_offset);
++	if (ret) {
++		dev_warn(&pdev->dev,
++			 "no vita,tx-fifo-offset, using 0x00 (unverified)\n");
++		i2s->tx_fifo_offset = 0;
++	}
++
++	i2s->tx_fifo_addr = fifo_phys + i2s->tx_fifo_offset;
++
++	i2s->mclk = devm_clk_get_optional(&pdev->dev, "mclk");
++	if (IS_ERR(i2s->mclk))
++		return PTR_ERR(i2s->mclk);
++
++	i2s->rst = devm_reset_control_get_optional_exclusive(&pdev->dev, NULL);
++	if (IS_ERR(i2s->rst))
++		return PTR_ERR(i2s->rst);
++
++	if (i2s->mclk) {
++		ret = clk_prepare_enable(i2s->mclk);
++		if (ret)
++			return dev_err_probe(&pdev->dev, ret,
++					     "cannot enable mclk\n");
++	}
++
++	ret = reset_control_deassert(i2s->rst);
++	if (ret)
++		goto err_mclk;
++
++	vita_i2s_gate_enable(i2s, true);
++	msleep(10);
++
++	vita_i2s_dump(i2s);
++
++	i2s->playback_dma.addr = i2s->tx_fifo_addr;
++	i2s->playback_dma.addr_width = DMA_SLAVE_BUSWIDTH_4_BYTES;
++	i2s->playback_dma.maxburst = 4;
++
++	platform_set_drvdata(pdev, i2s);
++
++	ret = devm_snd_soc_register_component(&pdev->dev, &vita_i2s_component,
++					      &vita_i2s_dai, 1);
++	if (ret)
++		goto err_gate;
++
++	ret = devm_snd_dmaengine_pcm_register(&pdev->dev,
++					      &vita_i2s_pcm_config, 0);
++	if (ret)
++		goto err_gate;
++
++	dev_info(&pdev->dev,
++		 "I2S%u ready (TX FIFO at +0x%x, DMAC4 fed)\n",
++		 i2s->index, i2s->tx_fifo_offset);
++
++	return 0;
++
++err_gate:
++	vita_i2s_gate_enable(i2s, false);
++	reset_control_assert(i2s->rst);
++err_mclk:
++	if (i2s->mclk)
++		clk_disable_unprepare(i2s->mclk);
++	return ret;
++}
++
++static void vita_i2s_remove(struct platform_device *pdev)
++{
++	struct vita_i2s *i2s = platform_get_drvdata(pdev);
++
++	vita_i2s_gate_enable(i2s, false);
++	reset_control_assert(i2s->rst);
++	if (i2s->mclk)
++		clk_disable_unprepare(i2s->mclk);
++}
++
++static const struct of_device_id vita_i2s_of_match[] = {
++	{ .compatible = "vita,i2s" },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, vita_i2s_of_match);
++
++static struct platform_driver vita_i2s_driver = {
++	.probe = vita_i2s_probe,
++	.remove = vita_i2s_remove,
++	.driver = {
++		.name = "vita-i2s",
++		.of_match_table = vita_i2s_of_match,
++	},
++};
++module_platform_driver(vita_i2s_driver);
++
++MODULE_AUTHOR("LinuxOnVita contributors");
++MODULE_DESCRIPTION("PlayStation Vita Kermit I2S controller (baseline)");
++MODULE_LICENSE("GPL");
+diff --git a/sound/soc/vita/vita-spdif.c b/sound/soc/vita/vita-spdif.c
+new file mode 100644
+index 0000000..a0a6ecf
+--- /dev/null
++++ b/sound/soc/vita/vita-spdif.c
+@@ -0,0 +1,230 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * PlayStation TV (Kermit) SPDIF transmitter (baseline)
++ *
++ * The PS TV sends audio to the ADV7533 HDMI transmitter over the SoC SPDIF
++ * block at 0xE04D0000 instead of I2S.  The internal register map is not
++ * public, so this baseline only takes the block out of reset, enables its
++ * Pervasive clock gate, dumps its registers, and registers a DAI plus a
++ * dmaengine PCM that DMAC4 can feed at the FIFO offset from the device tree.
++ */
++
++#include <linux/dma-mapping.h>
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/reset.h>
++#include <sound/dmaengine_pcm.h>
++#include <sound/pcm_params.h>
++#include <sound/soc.h>
++
++#define VITA_SPDIF_DUMP_REGS	64
++#define VITA_SPDIF_GATE_OFFSET	0xF0
++
++struct vita_spdif {
++	struct device *dev;
++	void __iomem *regs;
++	void __iomem *gate;
++	unsigned int tx_fifo_offset;
++	dma_addr_t tx_fifo_addr;
++	struct reset_control *rst;
++	struct snd_dmaengine_dai_dma_data playback_dma;
++};
++
++static int vita_spdif_dai_probe(struct snd_soc_dai *dai)
++{
++	struct vita_spdif *spdif = dev_get_drvdata(dai->dev);
++
++	snd_soc_dai_init_dma_data(dai, &spdif->playback_dma, NULL);
++	return 0;
++}
++
++static int vita_spdif_hw_params(struct snd_pcm_substream *substream,
++				struct snd_pcm_hw_params *params,
++				struct snd_soc_dai *dai)
++{
++	struct vita_spdif *spdif = dev_get_drvdata(dai->dev);
++
++	if (params_rate(params) < 8000 || params_rate(params) > 48000)
++		return -EINVAL;
++
++	spdif->playback_dma.addr = spdif->tx_fifo_addr;
++	return 0;
++}
++
++static const struct snd_soc_dai_ops vita_spdif_dai_ops = {
++	.probe = vita_spdif_dai_probe,
++	.hw_params = vita_spdif_hw_params,
++};
++
++static struct snd_soc_dai_driver vita_spdif_dai = {
++	.name = "vita-spdif",
++	.playback = {
++		.stream_name = "Playback",
++		.channels_min = 1,
++		.channels_max = 2,
++		.rates = SNDRV_PCM_RATE_44100 | SNDRV_PCM_RATE_48000,
++		.formats = SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S32_LE,
++	},
++	.ops = &vita_spdif_dai_ops,
++};
++
++static const struct snd_soc_component_driver vita_spdif_component = {
++	.name = "vita-spdif",
++	.legacy_dai_naming = 1,
++};
++
++static const struct snd_pcm_hardware vita_spdif_pcm_hardware = {
++	.info = SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_MMAP_VALID |
++		SNDRV_PCM_INFO_INTERLEAVED | SNDRV_PCM_INFO_BLOCK_TRANSFER,
++	.formats = SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S32_LE,
++	.rates = SNDRV_PCM_RATE_44100 | SNDRV_PCM_RATE_48000,
++	.rate_min = 8000,
++	.rate_max = 48000,
++	.channels_min = 1,
++	.channels_max = 2,
++	.buffer_bytes_max = 256 * 1024,
++	.period_bytes_min = 256,
++	.period_bytes_max = 64 * 1024,
++	.periods_min = 2,
++	.periods_max = 128,
++};
++
++static const struct snd_dmaengine_pcm_config vita_spdif_pcm_config = {
++	.pcm_hardware = &vita_spdif_pcm_hardware,
++	.prealloc_buffer_size = 128 * 1024,
++};
++
++static void vita_spdif_gate_enable(struct vita_spdif *spdif, bool enable)
++{
++	u32 val;
++
++	if (!spdif->gate)
++		return;
++
++	val = readl(spdif->gate + VITA_SPDIF_GATE_OFFSET);
++	if (enable)
++		val |= 1;
++	else
++		val &= ~1;
++	writel(val, spdif->gate + VITA_SPDIF_GATE_OFFSET);
++}
++
++static void vita_spdif_dump(struct vita_spdif *spdif)
++{
++	unsigned int i;
++
++	dev_info(spdif->dev, "SPDIF register dump (unverified map):\n");
++	for (i = 0; i < VITA_SPDIF_DUMP_REGS; i += 4)
++		dev_info(spdif->dev, "  +%02x: %08x %08x %08x %08x\n", i * 4,
++			 readl(spdif->regs + (i + 0) * 4),
++			 readl(spdif->regs + (i + 1) * 4),
++			 readl(spdif->regs + (i + 2) * 4),
++			 readl(spdif->regs + (i + 3) * 4));
++}
++
++static int vita_spdif_probe(struct platform_device *pdev)
++{
++	struct vita_spdif *spdif;
++	struct resource *res;
++	resource_size_t fifo_phys;
++	int ret;
++
++	spdif = devm_kzalloc(&pdev->dev, sizeof(*spdif), GFP_KERNEL);
++	if (!spdif)
++		return -ENOMEM;
++
++	spdif->dev = &pdev->dev;
++
++	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++	if (!res)
++		return -ENODEV;
++
++	spdif->regs = devm_ioremap_resource(&pdev->dev, res);
++	if (IS_ERR(spdif->regs))
++		return PTR_ERR(spdif->regs);
++
++	/* DMAC4 is not MMU aware, so the FIFO address must be physical. */
++	fifo_phys = res->start;
++
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "gate");
++	if (res) {
++		spdif->gate = devm_ioremap_resource(&pdev->dev, res);
++		if (IS_ERR(spdif->gate))
++			return PTR_ERR(spdif->gate);
++	}
++
++	ret = device_property_read_u32(&pdev->dev, "vita,tx-fifo-offset",
++				       &spdif->tx_fifo_offset);
++	if (ret)
++		spdif->tx_fifo_offset = 0;
++
++	spdif->tx_fifo_addr = fifo_phys + spdif->tx_fifo_offset;
++
++	spdif->rst = devm_reset_control_get_optional_exclusive(&pdev->dev, NULL);
++	if (IS_ERR(spdif->rst))
++		return PTR_ERR(spdif->rst);
++
++	ret = reset_control_deassert(spdif->rst);
++	if (ret)
++		return ret;
++
++	vita_spdif_gate_enable(spdif, true);
++	msleep(10);
++	vita_spdif_dump(spdif);
++
++	spdif->playback_dma.addr = spdif->tx_fifo_addr;
++	spdif->playback_dma.addr_width = DMA_SLAVE_BUSWIDTH_4_BYTES;
++	spdif->playback_dma.maxburst = 4;
++
++	platform_set_drvdata(pdev, spdif);
++
++	ret = devm_snd_soc_register_component(&pdev->dev,
++					      &vita_spdif_component,
++					      &vita_spdif_dai, 1);
++	if (ret)
++		goto err_gate;
++
++	ret = devm_snd_dmaengine_pcm_register(&pdev->dev,
++					      &vita_spdif_pcm_config, 0);
++	if (ret)
++		goto err_gate;
++
++	dev_info(&pdev->dev, "SPDIF ready (TX FIFO at +0x%x)\n",
++		 spdif->tx_fifo_offset);
++	return 0;
++
++err_gate:
++	vita_spdif_gate_enable(spdif, false);
++	reset_control_assert(spdif->rst);
++	return ret;
++}
++
++static void vita_spdif_remove(struct platform_device *pdev)
++{
++	struct vita_spdif *spdif = platform_get_drvdata(pdev);
++
++	vita_spdif_gate_enable(spdif, false);
++	reset_control_assert(spdif->rst);
++}
++
++static const struct of_device_id vita_spdif_of_match[] = {
++	{ .compatible = "vita,spdif" },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, vita_spdif_of_match);
++
++static struct platform_driver vita_spdif_driver = {
++	.probe = vita_spdif_probe,
++	.remove = vita_spdif_remove,
++	.driver = {
++		.name = "vita-spdif",
++		.of_match_table = vita_spdif_of_match,
++	},
++};
++module_platform_driver(vita_spdif_driver);
++
++MODULE_AUTHOR("LinuxOnVita contributors");
++MODULE_DESCRIPTION("PlayStation TV Kermit SPDIF transmitter (baseline)");
++MODULE_LICENSE("GPL");

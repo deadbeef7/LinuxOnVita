@@ -3,6 +3,21 @@
 All notable changes to LinuxOnVita are documented here.
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) conventions.
 
+## [Unreleased]
+
+### What's New
+- Added a baseline Linux audio stack for the PS Vita 1000, PS Vita 2000, and PlayStation TV: `snd-soc-vita` binds the Kermit I2S or SPDIF block to the onboard WM1803E / WM1804E codec (WM8962 register compatible) or to the PS TV ADV7533 HDMI transmitter.
+- Added the `vita-dmac4` dmaengine driver for the 16-channel audio DMA controller at `0xE0400000`, with memcpy, slave scatter-gather, and cyclic transfers for PCM streaming.
+- Added AudioClk control for the P1P40167 clockgen in the syscon driver, with 44.1 / 48 kHz selection and a `audio_clk` sysfs attribute.
+
+### What's Changed
+- Added the `dtb-$(CONFIG_ARCH_VITA)` rule so the Vita device trees are built with the kernel.
+- Enabled the audio codec, I2S/SPDIF, DMAC4, and fixed-regulator options in `vita_defconfig` and in the Docker kernel build script.
+- The kernel build script now prints a warning when a tracked patch does not apply, instead of skipping it silently.
+
+### Notes
+- The I2S and SPDIF register maps are not public yet. The drivers take the blocks out of reset, enable their clocks, dump the registers to `dmesg`, and stream PCM through DMAC4 at the device tree `vita,tx-fifo-offset`. Audio output is not verified on hardware.
+
 ## [v1.8.0] - 2026-12-07
 
 ### What's New

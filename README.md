@@ -51,6 +51,7 @@ While original proof-of-concept projects proved that modern Linux can boot on th
 ## ✨ Features
 
 - **Hardware 2D Graphics & Video Acceleration (`vita-gpu`):** Kernel DRM/KMS display and PowerVR SGX543MP4+ 2D acceleration across PS Vita 1000, PS Vita 2000, and PlayStation TV, paired with a custom Xorg EXA 2D and XVideo driver in `alpine-desktop`, an interactive CPU-vs-GPU benchmark utility, and a bundled H.264 Big Buck Bunny test clip.
+- **Experimental Onboard Audio (`snd-soc-vita`):** Kernel audio stack for the Wolfson WM1803E / WM1804E codec (WM8962 register compatible) on I2C0, fed by the Kermit I2S block through the new DMAC4 DMA engine, with SPDIF HDMI audio on PlayStation TV and AudioClk control through the syscon clockgen. The I2S and SPDIF register maps are not public yet, so the drivers dump their registers to `dmesg` and leave the block programming to the firmware; playback is not verified on hardware.
 - **Web-Based Management Portal & Wireless File Transfer (`vita-webui`):** Zero-dependency native HTTP server listening on port 8080 (`http://vita.local:8080` or `http://<VITA_IP>:8080`) featuring live telemetry dashboards (CPU, RAM, storage, Wi-Fi), drag-and-drop file transfers directly to `/mnt/ux0/` with storage protection auto-elevation, an in-browser web terminal, and hardware controls.
 - **Handheld Control Center TUI (`vita-config` / `config`):** Unified, interactive handheld configuration console (inspired by `raspi-config`) with live dashboard telemetry (Hardware Model, CPU Profile, Wi-Fi, Bluetooth, Storage, Display) and submenus for networking, bluetooth, model-aware display backlight, CPU profiles, storage safety, and desktop preferences.
 - **Bluetooth Subsystem & Peripheral Manager (`vita-bluetooth`):** Marvell 88W8787 combo Bluetooth driver enablement (`CONFIG_BT_MRVL_SDIO=y`) with BlueZ 5 daemon, automatic discovery, one-touch peripheral pairing (keyboards, mice, gamepads, audio), and desktop GUI integration.
@@ -162,7 +163,7 @@ For full usage instructions, gamepad shortcuts, and Wi-Fi setup, see the **[Comp
 | **Power Management & Sleep** | **Working** | Automated dimming/sleep, burn-in protection, and power button shutdown (`vita-powerd`) |
 | **PlayStation Blue LED** | **Working** | Dynamic triggers (heartbeat, disk I/O, activity, solid on/off) via `vita-led` |
 | **Bluetooth** | **Working** | Marvell SD8787 (BT 2.1+EDR / 3.0+HS) via `btmrvl_sdio` with BlueZ 5, `vita-bluetooth` manager, and audio profiles |
-| **Audio** | **Not yet supported** | Vita audio codec lacks an active Linux ALSA driver |
+| **Audio** | **Experimental** | Baseline `snd-soc-vita` stack: WM1803E / WM1804E codec (WM8962 compatible) over Kermit I2S0 with DMAC4 DMA, plus SPDIF HDMI audio on PS TV. The I2S/SPDIF register maps are not public, so sound output is untested on hardware |
 | **3D GPU Acceleration** | **Not supported** | PowerVR SGX543MP4+ lacks open-source Linux drivers (software rendering via simplefb) |
 
 ---
